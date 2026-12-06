@@ -152,6 +152,10 @@ impl Default for RestartPolicy {
 pub struct UpdatePolicy {
     pub max_parallel: u32,
     pub min_healthy_time_seconds: u32,
+    /// Rolling updates and drains move workloads out of at most this many
+    /// zones at once. Unset: no limit. Omitted when unset (stable hashes).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_parallel_zones: Option<u32>,
 }
 
 impl Default for UpdatePolicy {
@@ -159,6 +163,7 @@ impl Default for UpdatePolicy {
         Self {
             max_parallel: 1,
             min_healthy_time_seconds: 10,
+            max_parallel_zones: None,
         }
     }
 }
@@ -254,6 +259,50 @@ pub struct CheckSpec {
     pub grace_seconds: u32,
 }
 
+/// What a service's replicas are spread across (`[constraints] spread_by`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SpreadBy {
+    /// Availability zones (AWS) or availability domains (OCI).
+    #[default]
+    Zone,
+    /// OCI fault domains, within their availability domain; zones where
+    /// nodes report no fault domain.
+    FaultDomain,
+    /// Nodes only.
+    Node,
+}
+
+impl SpreadBy {
+    pub const NAMES: &'static [&'static str] = &["zone", "fault_domain", "node"];
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Zone => "zone",
+            Self::FaultDomain => "fault_domain",
+            Self::Node => "node",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "zone" => Some(Self::Zone),
+            "fault_domain" => Some(Self::FaultDomain),
+            "node" => Some(Self::Node),
+            _ => None,
+        }
+    }
+
+    /// How a domain is named in messages.
+    pub fn noun(&self) -> &'static str {
+        match self {
+            Self::Zone => "zone",
+            Self::FaultDomain => "fault domain",
+            Self::Node => "node",
+        }
+    }
+}
+
 /// Canonical form of a validated manifest. Field order and `BTreeMap` make the
 /// JSON serialisation deterministic, which `spec_hash` relies on (FR-MAN-02).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -281,6 +330,17 @@ pub struct ServiceSpec {
     pub memory_bytes: u64,
     pub disk_bytes: u64,
     pub required_class: Option<String>,
+    /// What replicas are spread across (`[constraints] spread_by`). None:
+    /// zones, where nodes report them. Omitted when unset (stable hashes).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spread_by: Option<SpreadBy>,
+    /// The most replicas in one spread domain (a zone, fault domain or node,
+    /// per `spread_by`); more stay PENDING. Omitted when unset.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_per_zone: Option<u32>,
+    /// Zones replicas may run in; empty: any. Omitted when empty.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub required_zones: Vec<String>,
     pub env: BTreeMap<String, String>,
     /// Environment variables whose values the agent resolves at container
     /// start: name -> reference (`ssm:<parameter>` or `file:<path>`). Only
@@ -428,6 +488,7 @@ pub const AGENT_FEATURES: &[&str] = &[
     "health_checks",
     "host_ip",
     "logging",
+    "node_topology",
     "node_values",
     "pids_limit",
     "secret_files",
@@ -446,7 +507,26 @@ pub fn is_cloud_name(s: &str) -> bool {
 
 /// What `${node.NAME}` in an [env] value can name, substituted by the agent
 /// with its own node's value at container start.
-pub const NODE_VALUES: &[&str] = &["advertise_ip", "class", "hostname", "id"];
+pub const NODE_VALUES: &[&str] = &[
+    "advertise_ip",
+    "class",
+    "fault_domain",
+    "hostname",
+    "id",
+    "provider",
+    "region",
+    "zone",
+];
+
+/// The `NODE_VALUES` that only agents with the `node_topology` feature know.
+pub const NODE_TOPOLOGY_VALUES: &[&str] = &["fault_domain", "provider", "region", "zone"];
+
+/// Whether `value` names one of `NODE_TOPOLOGY_VALUES`.
+fn uses_node_topology(value: &str) -> bool {
+    NODE_TOPOLOGY_VALUES
+        .iter()
+        .any(|n| value.contains(&format!("${{node.{n}}}")))
+}
 
 /// Replace `${service.id}` and `${workload.id}` in a `[logging]` option
 /// value. An unclosed reference or another name is an error.
@@ -572,6 +652,14 @@ impl ServiceSpec {
         if self.env.values().any(|v| v.contains("${node.")) {
             f.push("node_values");
         }
+        if self.env.values().any(|v| uses_node_topology(v))
+            || self
+                .logging
+                .as_ref()
+                .is_some_and(|l| l.options.values().any(|v| uses_node_topology(v)))
+        {
+            f.push("node_topology");
+        }
         if self.service_type == ServiceType::Batch {
             f.push("batch");
         }
@@ -644,6 +732,9 @@ impl ServiceSpec {
             && self.memory_bytes == other.memory_bytes
             && self.disk_bytes == other.disk_bytes
             && self.required_class == other.required_class
+            && self.spread_by == other.spread_by
+            && self.max_per_zone == other.max_per_zone
+            && self.required_zones == other.required_zones
             && self.env == other.env
             && self.secrets == other.secrets
             && self.secret_files == other.secret_files
@@ -697,6 +788,9 @@ impl ServiceSpec {
         cmp!("memory_bytes", self.memory_bytes, new.memory_bytes);
         cmp!("disk_bytes", self.disk_bytes, new.disk_bytes);
         cmp!("required_class", self.required_class, new.required_class);
+        cmp!("spread_by", self.spread_by, new.spread_by);
+        cmp!("max_per_zone", self.max_per_zone, new.max_per_zone);
+        cmp!("required_zones", self.required_zones, new.required_zones);
         cmp!("env", self.env, new.env);
         cmp!("ports", self.ports, new.ports);
         cmp!("volumes", self.volumes, new.volumes);
@@ -728,6 +822,9 @@ mod tests {
             memory_bytes: 512 << 20,
             disk_bytes: 1 << 30,
             required_class: None,
+            spread_by: None,
+            max_per_zone: None,
+            required_zones: vec![],
             env: BTreeMap::new(),
             secrets: BTreeMap::new(),
             secret_files: BTreeMap::new(),
@@ -857,6 +954,15 @@ mod tests {
         let mut s = spec();
         s.env.insert("A".into(), "${node.id}".into());
         assert_eq!(s.required_features(), vec!["node_values"]);
+        // Topology values need agents that report them.
+        s.env.insert("B".into(), "${node.zone}".into());
+        assert_eq!(s.required_features(), vec!["node_values", "node_topology"]);
+        let mut l = spec();
+        l.logging = Some(LoggingSpec {
+            driver: "awslogs".into(),
+            options: [("awslogs-region".to_string(), "${node.region}".to_string())].into(),
+        });
+        assert_eq!(l.required_features(), vec!["node_topology", "logging"]);
     }
 
     /// Old specs keep their hash; hardening and logging require the

@@ -160,6 +160,9 @@ message NodeSummary {
   string zone = 16;
   string instance_id = 17;
   uint32 max_block_volumes = 18;
+  string provider = 19;
+  string region = 20;
+  string fault_domain = 21;
 }
 
 message DrainNodeRequest {

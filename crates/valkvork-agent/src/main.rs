@@ -79,11 +79,9 @@ async fn run(args: Args) -> Result<(), ValkvorkError> {
     let reserved_mem = parse_size(&cfg.reserved.memory)
         .map_err(|e| ValkvorkError::Config(e.to_string()))?
         .as_u64();
-    let (zone, instance_id) =
-        identity::topology(cfg.zone.as_deref(), cfg.instance_id.as_deref()).await;
+    let topology = identity::topology(identity::TopologyConfig::from_agent(&cfg)).await;
     let node = NodeInfo {
-        zone,
-        instance_id,
+        topology,
         max_block_volumes: cfg.block_volumes.max,
         node_id: node_id.clone(),
         hostname: identity::hostname(),
@@ -104,6 +102,10 @@ async fn run(args: Args) -> Result<(), ValkvorkError> {
         %runtime,
         cpu_millicores = node.allocatable_cpu_millicores,
         memory_bytes = node.allocatable_memory_bytes,
+        provider = %node.topology.provider,
+        region = %node.topology.region,
+        zone = %node.topology.zone,
+        fault_domain = %node.topology.fault_domain,
         "starting agent"
     );
 
@@ -161,6 +163,7 @@ async fn run(args: Args) -> Result<(), ValkvorkError> {
             node_id: node.node_id.clone(),
             node_class: cfg.node_class.clone(),
             hostname: node.hostname.clone(),
+            topology: node.topology.clone(),
             secrets: Arc::new(valkvork_agent::secrets::SecretResolver::new(
                 cfg.secrets.clone(),
             )),

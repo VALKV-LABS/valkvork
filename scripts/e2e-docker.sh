@@ -79,6 +79,8 @@ docker_socket       = "/var/run/docker.sock"
 registry_auth_file  = "$W/none.json"
 advertise_ip        = "$IP"
 metrics_listen_addr = "127.0.0.1:9411"
+provider            = "none"
+region              = "local"
 zone                = "local-a"
 instance_id         = "i-e2e"
 

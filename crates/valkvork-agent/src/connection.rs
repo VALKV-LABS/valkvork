@@ -26,8 +26,7 @@ pub struct NodeInfo {
     pub allocatable_cpu_millicores: u32,
     pub allocatable_memory_bytes: u64,
     pub runtime: String,
-    pub zone: String,
-    pub instance_id: String,
+    pub topology: crate::identity::Topology,
     pub max_block_volumes: u32,
 }
 
@@ -172,8 +171,11 @@ impl Session<'_> {
                 )
                 .collect(),
             block_volumes: supervisor.block_volumes_in_use(),
-            zone: node.zone.clone(),
-            instance_id: node.instance_id.clone(),
+            zone: node.topology.zone.clone(),
+            instance_id: node.topology.instance_id.clone(),
+            provider: node.topology.provider.clone(),
+            region: node.topology.region.clone(),
+            fault_domain: node.topology.fault_domain.clone(),
             max_block_volumes: node.max_block_volumes,
         };
         let inventory = register.inventory.len();

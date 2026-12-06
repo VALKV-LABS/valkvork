@@ -223,7 +223,7 @@ Every scale-in and instance refresh would pass through an ASG lifecycle hook tha
 
 ### Topology Anti-affinity and Failure-domain Spread
 
-*FR-STO-21, spec §1.4.* "Replicas must not share a failure domain", per zone, rack or host. Today the scheduler spreads by allocation ratio only, and same-service count is merely a tie-break. A first step would be to report a `zone` per node (needed for block volumes anyway) and add a score term, or a hard filter, for replicas already in that zone.
+*FR-STO-21, spec §1.4.* "Replicas must not share a failure domain", per zone, rack or host. **Built for zones and fault domains** (issue #30): nodes report provider, region, zone and fault domain; the scheduler spreads replicas across zones first, and `[constraints] spread_by`, `max_per_zone` and `required_zones` make it a rule (see [scheduler.md](components/scheduler.md#zones)). AWS only for now: OCI as a provider (metadata, OCIR, OCI Vault secrets, OCI block volumes) is issue #31. Racks or hosts as domains are still open.
 
 ### Out-of-band Volume Reconciliation
 

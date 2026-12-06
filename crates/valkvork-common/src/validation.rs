@@ -8,7 +8,7 @@ use crate::errors::{ValidationError, ValidationErrorCode as Code};
 use crate::models::{
     interpolate_node, interpolate_secrets, interpolate_workload, AutoscaleSpec, CheckSpec,
     LoggingSpec, PortSpec, RestartPolicy, SecretFileSpec, SecuritySpec, ServiceSpec, ServiceType,
-    UpdatePolicy, VolumeSpec,
+    SpreadBy, UpdatePolicy, VolumeSpec,
 };
 use crate::units::{parse_duration, parse_size};
 use regex::Regex;
@@ -143,6 +143,92 @@ struct RawResources {
 struct RawConstraints {
     #[serde(default)]
     required_class: Option<String>,
+    #[serde(default)]
+    spread_by: Option<String>,
+    #[serde(default)]
+    max_per_zone: Option<i64>,
+    #[serde(default)]
+    required_zones: Option<Vec<String>>,
+}
+
+/// `[constraints]`, canonical.
+#[derive(Default)]
+struct Constraints {
+    required_class: Option<String>,
+    spread_by: Option<SpreadBy>,
+    max_per_zone: Option<u32>,
+    required_zones: Vec<String>,
+}
+
+fn canonical_constraints(
+    c: Option<RawConstraints>,
+    replicas: i64,
+    out: &mut Vec<ValidationError>,
+    ok: &mut bool,
+) -> Constraints {
+    let Some(c) = c else {
+        return Constraints::default();
+    };
+    let mut bad = |field: &str, msg: String| {
+        out.push(ValidationError::new(
+            Code::InvalidResourceSpec,
+            &format!("constraints.{field}"),
+            &msg,
+        ));
+        *ok = false;
+    };
+    let spread_by = c.spread_by.and_then(|s| match SpreadBy::parse(&s) {
+        Some(v) => Some(v),
+        None => {
+            bad(
+                "spread_by",
+                format!("{s:?} must be one of {}", SpreadBy::NAMES.join(", ")),
+            );
+            None
+        }
+    });
+    let max_per_zone = c.max_per_zone.and_then(|m| {
+        if m < 1 || m > u32::MAX as i64 {
+            bad("max_per_zone", "max_per_zone must be >= 1".into());
+            None
+        } else {
+            Some(m as u32)
+        }
+    });
+    let mut required_zones = c.required_zones.unwrap_or_default();
+    for z in &required_zones {
+        if !crate::models::is_cloud_name(z) {
+            bad(
+                "required_zones",
+                format!("{z:?} is not a zone name: letters, digits and '-' only"),
+            );
+        }
+    }
+    required_zones.sort();
+    if required_zones.windows(2).any(|w| w[0] == w[1]) {
+        bad("required_zones", "a zone is listed twice".into());
+    }
+    required_zones.dedup();
+    if let (Some(m), false) = (max_per_zone, required_zones.is_empty()) {
+        let room = m as i64 * required_zones.len() as i64;
+        if spread_by.unwrap_or_default() == SpreadBy::Zone && replicas > room {
+            out.push(ValidationError::warning(
+                Code::InvalidResourceSpec,
+                "constraints.max_per_zone",
+                &format!(
+                    "{replicas} replicas but at most {m} in each of {} zones: {} will stay PENDING",
+                    required_zones.len(),
+                    replicas - room
+                ),
+            ));
+        }
+    }
+    Constraints {
+        required_class: c.required_class.filter(|c| !c.is_empty()),
+        spread_by,
+        max_per_zone,
+        required_zones,
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -197,6 +283,8 @@ struct RawAutoscale {
 struct RawUpdate {
     #[serde(default)]
     max_parallel: Option<i64>,
+    #[serde(default)]
+    max_parallel_zones: Option<i64>,
     #[serde(default)]
     min_healthy_time: Option<String>,
 }
@@ -363,6 +451,9 @@ fn canonicalise(mut raw: RawManifest, out: &mut Vec<ValidationError>) -> Option<
         }
     });
 
+    let constraints =
+        canonical_constraints(raw.constraints.take(), raw.service.replicas, out, &mut ok);
+
     let update = match raw.update {
         None => UpdatePolicy::default(),
         Some(u) => {
@@ -375,7 +466,21 @@ fn canonicalise(mut raw: RawManifest, out: &mut Vec<ValidationError>) -> Option<
                 ));
                 ok = false;
             }
+            let max_parallel_zones = u.max_parallel_zones.and_then(|m| {
+                if m < 1 || m > u32::MAX as i64 {
+                    out.push(ValidationError::new(
+                        Code::InvalidResourceSpec,
+                        "update.max_parallel_zones",
+                        "max_parallel_zones must be >= 1",
+                    ));
+                    ok = false;
+                    None
+                } else {
+                    Some(m as u32)
+                }
+            });
             UpdatePolicy {
+                max_parallel_zones,
                 max_parallel: max_parallel.max(1) as u32,
                 min_healthy_time_seconds: duration_field(
                     "update.min_healthy_time",
@@ -828,10 +933,10 @@ fn canonicalise(mut raw: RawManifest, out: &mut Vec<ValidationError>) -> Option<
             Some(d) => size_field("resources.disk", d, out),
             None => 1 << 30,
         },
-        required_class: raw
-            .constraints
-            .and_then(|c| c.required_class)
-            .filter(|c| !c.is_empty()),
+        required_class: constraints.required_class,
+        spread_by: constraints.spread_by,
+        max_per_zone: constraints.max_per_zone,
+        required_zones: constraints.required_zones,
         env: raw.env,
         secrets: env_secrets,
         secret_files,
@@ -2097,8 +2202,89 @@ target_cpu_percent = 75
         );
         let p = parse_manifest_str(&ok).unwrap();
         assert!(p.spec.required_features().contains(&"node_values"));
+        assert!(!p.spec.required_features().contains(&"node_topology"));
+        let zoned = VALID.replace(
+            "A = \"1\"",
+            "A = \"${node.provider}/${node.region}/${node.zone}/${node.fault_domain}\"",
+        );
+        let p = parse_manifest_str(&zoned).unwrap();
+        assert!(p.spec.required_features().contains(&"node_topology"));
         let bad = VALID.replace("A = \"1\"", "X = \"${node.instance_id}\"");
         assert_eq!(err_code(&bad), (Code::InvalidResourceSpec, "env.X".into()));
+    }
+
+    #[test]
+    fn zone_constraints() {
+        let with = |c: &str| {
+            VALID.replace(
+                "required_class = \"general\"",
+                &format!("required_class = \"general\"\n{c}"),
+            )
+        };
+        let p = parse_manifest_str(&with(
+            "spread_by = \"fault_domain\"\nmax_per_zone = 2\nrequired_zones = [\"us-east-1b\", \"us-east-1a\"]",
+        ))
+        .unwrap();
+        assert_eq!(p.spec.spread_by, Some(SpreadBy::FaultDomain));
+        assert_eq!(p.spec.max_per_zone, Some(2));
+        // Sorted: the order in the manifest does not change the hash.
+        assert_eq!(p.spec.required_zones, vec!["us-east-1a", "us-east-1b"]);
+        assert!(p.warnings.is_empty());
+
+        // A spec without them keeps its hash: nothing new is serialised.
+        let plain = parse_manifest_str(VALID).unwrap().spec;
+        let json = plain.canonical_json();
+        for k in [
+            "spread_by",
+            "max_per_zone",
+            "required_zones",
+            "max_parallel_zones",
+        ] {
+            assert!(!json.contains(k), "{k} in {json}");
+        }
+
+        assert_eq!(
+            err_code(&with("spread_by = \"rack\"")),
+            (Code::InvalidResourceSpec, "constraints.spread_by".into())
+        );
+        assert_eq!(
+            err_code(&with("max_per_zone = 0")),
+            (Code::InvalidResourceSpec, "constraints.max_per_zone".into())
+        );
+        assert_eq!(
+            err_code(&with("required_zones = [\"a\", \"a\"]")),
+            (
+                Code::InvalidResourceSpec,
+                "constraints.required_zones".into()
+            )
+        );
+        assert_eq!(
+            err_code(&with("required_zones = [\"bad zone\"]")),
+            (
+                Code::InvalidResourceSpec,
+                "constraints.required_zones".into()
+            )
+        );
+        // 3 replicas, at most 1 in each of 2 zones: a warning.
+        let p = parse_manifest_str(&with("max_per_zone = 1\nrequired_zones = [\"z1\", \"z2\"]"))
+            .unwrap();
+        assert_eq!(p.warnings.len(), 1, "{:?}", p.warnings);
+        assert!(p.warnings[0].message.contains("1 will stay PENDING"));
+
+        let upd = VALID.replace(
+            "[env]",
+            "[update]\nmax_parallel = 2\nmax_parallel_zones = 1\n\n[env]",
+        );
+        let p = parse_manifest_str(&upd).unwrap();
+        assert_eq!(p.spec.update.max_parallel_zones, Some(1));
+        let bad = upd.replace("max_parallel_zones = 1", "max_parallel_zones = 0");
+        assert_eq!(
+            err_code(&bad),
+            (
+                Code::InvalidResourceSpec,
+                "update.max_parallel_zones".into()
+            )
+        );
     }
 
     /// Every manifest in examples/ is valid.

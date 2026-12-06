@@ -391,16 +391,22 @@ function nodeStatus(n) {
   return h('span', {}, badge(n.status), n.draining ? [' ', badge('DRAINING')] : null);
 }
 
+// A node's zone, and its fault domain where it has one (OCI).
+function nodeZone(n) {
+  if (!n.zone) return '—';
+  return n.fault_domain ? `${n.zone} / ${n.fault_domain}` : n.zone;
+}
+
 async function nodesPage() {
   const nodes = await api('nodes');
   nodes.sort((a, b) => a.node_class.localeCompare(b.node_class) || a.hostname.localeCompare(b.hostname));
   return h('div', {},
     h('h1', {}, 'Nodes'),
     h('p', { class: 'sub' }, `${nodes.length} nodes`),
-    table(['Node', 'Hostname', 'Class', 'Status', 'CPU', 'Memory', '#Workloads', 'Heartbeat', 'Agent', 'Runtime'],
+    table(['Node', 'Hostname', 'Class', 'Zone', 'Status', 'CPU', 'Memory', '#Workloads', 'Heartbeat', 'Agent', 'Runtime'],
       nodes.map((n) => [
         link(`/ui/nodes/${enc(n.node_id)}`, short(n.node_id)),
-        n.hostname, n.node_class, nodeStatus(n),
+        n.hostname, n.node_class, nodeZone(n), nodeStatus(n),
         bar(n.used_cpu_millicores, n.allocatable_cpu_millicores),
         bar(n.used_memory_bytes, n.allocatable_memory_bytes),
         n.workload_count, ago(n.last_heartbeat_at), n.agent_version, n.runtime,
@@ -483,6 +489,11 @@ async function nodePage(id) {
         h('dl', { class: 'facts' },
           h('dt', {}, 'Class'), h('dd', {}, n.node_class),
           h('dt', {}, 'Address'), h('dd', { class: 'mono' }, n.ip_address),
+          h('dt', {}, 'Provider'), h('dd', {}, n.provider || '—'),
+          h('dt', {}, 'Region'), h('dd', {}, n.region || '—'),
+          h('dt', {}, 'Zone'), h('dd', {}, n.zone || '—'),
+          n.fault_domain ? [h('dt', {}, 'Fault domain'), h('dd', {}, n.fault_domain)] : null,
+          h('dt', {}, 'Instance'), h('dd', { class: 'mono' }, n.instance_id || '—'),
           h('dt', {}, 'Heartbeat'), h('dd', {}, ago(n.last_heartbeat_at)),
           h('dt', {}, 'Agent'), h('dd', {}, n.agent_version),
           h('dt', {}, 'Runtime'), h('dd', {}, n.runtime),

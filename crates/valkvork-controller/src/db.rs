@@ -189,6 +189,16 @@ ALTER TABLE volumes ADD COLUMN iops INTEGER;
 ALTER TABLE volumes ADD COLUMN throughput_mibps INTEGER;
 "#,
     ),
+    (
+        6,
+        // Topology (issue #30): the node's provider, region and fault domain,
+        // beside its zone.
+        r#"
+ALTER TABLE nodes ADD COLUMN provider TEXT NOT NULL DEFAULT '';
+ALTER TABLE nodes ADD COLUMN region TEXT NOT NULL DEFAULT '';
+ALTER TABLE nodes ADD COLUMN fault_domain TEXT NOT NULL DEFAULT '';
+"#,
+    ),
 ];
 
 /// The serials a node may present: the newest, and the one before it so an
@@ -491,7 +501,8 @@ impl Db {
                 "SELECT node_id, hostname, ip_address, node_class, agent_version, runtime,
                         allocatable_cpu_millicores, allocatable_memory_bytes, host_volumes,
                         status, draining, last_heartbeat_at, created_at, updated_at,
-                        zone, instance_id, max_block_volumes FROM nodes",
+                        zone, instance_id, max_block_volumes, provider, region, fault_domain
+                 FROM nodes",
             )
             .map_err(db_err)?;
         let rows = stmt
@@ -514,6 +525,9 @@ impl Db {
                     zone: r.get(14)?,
                     instance_id: r.get(15)?,
                     max_block_volumes: r.get(16)?,
+                    provider: r.get(17)?,
+                    region: r.get(18)?,
+                    fault_domain: r.get(19)?,
                 })
             })
             .map_err(db_err)?;
@@ -602,8 +616,10 @@ impl Db {
             tx.prepare_cached(
                 "INSERT INTO nodes (node_id, hostname, ip_address, node_class, agent_version, runtime,
                     allocatable_cpu_millicores, allocatable_memory_bytes, host_volumes, status, draining,
-                    last_heartbeat_at, created_at, updated_at, zone, instance_id, max_block_volumes)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)
+                    last_heartbeat_at, created_at, updated_at, zone, instance_id, max_block_volumes,
+                    provider, region, fault_domain)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17,
+                    ?18, ?19, ?20)
                  ON CONFLICT(node_id) DO UPDATE SET
                     hostname = excluded.hostname, ip_address = excluded.ip_address,
                     node_class = excluded.node_class, agent_version = excluded.agent_version,
@@ -614,7 +630,9 @@ impl Db {
                     draining = excluded.draining, last_heartbeat_at = excluded.last_heartbeat_at,
                     updated_at = excluded.updated_at, zone = excluded.zone,
                     instance_id = excluded.instance_id,
-                    max_block_volumes = excluded.max_block_volumes",
+                    max_block_volumes = excluded.max_block_volumes,
+                    provider = excluded.provider, region = excluded.region,
+                    fault_domain = excluded.fault_domain",
             )
             .and_then(|mut s| {
                 s.execute(params![
@@ -635,6 +653,9 @@ impl Db {
                     n.zone,
                     n.instance_id,
                     n.max_block_volumes,
+                    n.provider,
+                    n.region,
+                    n.fault_domain,
                 ])
             })
             .map_err(db_err)?;
@@ -762,6 +783,18 @@ impl Db {
                 |r| r.get::<_, i64>(0),
             )
             .unwrap() as usize
+    }
+
+    #[cfg(test)]
+    pub fn event_messages_for_test(&self) -> Vec<String> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT message FROM cluster_events ORDER BY event_id")
+            .unwrap();
+        stmt.query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap()
     }
 
     #[cfg(test)]

@@ -54,33 +54,84 @@ pub fn hostname() -> String {
         .unwrap_or_else(|| "unknown".to_string())
 }
 
-/// The node's zone and instance id: agent.toml's, else the EC2 metadata
-/// service's, else empty (off a cloud). Anything not a plain cloud name is
-/// dropped.
-pub async fn topology(zone: Option<&str>, instance_id: Option<&str>) -> (String, String) {
-    topology_from(crate::secrets::IMDS, zone, instance_id).await
+/// Where the node runs: its provider, region, zone (AWS availability zone,
+/// OCI availability domain), fault domain (OCI; empty on AWS) and cloud
+/// instance id. Every field is empty when unknown.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Topology {
+    /// `aws` or `none`.
+    pub provider: String,
+    pub region: String,
+    pub zone: String,
+    pub fault_domain: String,
+    pub instance_id: String,
 }
 
-pub(crate) async fn topology_from(
-    imds: &str,
-    zone: Option<&str>,
-    instance_id: Option<&str>,
-) -> (String, String) {
-    let get = |set: Option<&str>, path: &'static str| {
-        let set = set.map(str::to_string);
-        async move {
-            match set {
-                Some(v) => Some(v),
-                None => crate::secrets::imds_get(imds, path).await,
-            }
-            .filter(|v| valkvork_common::models::is_cloud_name(v))
-            .unwrap_or_default()
+/// agent.toml's topology settings.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct TopologyConfig<'a> {
+    pub provider: Option<&'a str>,
+    pub region: Option<&'a str>,
+    pub zone: Option<&'a str>,
+    pub fault_domain: Option<&'a str>,
+    pub instance_id: Option<&'a str>,
+}
+
+impl<'a> TopologyConfig<'a> {
+    pub fn from_agent(cfg: &'a valkvork_common::config::AgentConfig) -> Self {
+        Self {
+            provider: cfg.provider.as_deref(),
+            region: cfg.region.as_deref(),
+            zone: cfg.zone.as_deref(),
+            fault_domain: cfg.fault_domain.as_deref(),
+            instance_id: cfg.instance_id.as_deref(),
+        }
+    }
+}
+
+/// The node's topology: agent.toml's values, the rest from the provider's
+/// metadata service. With `provider = "none"` only agent.toml's; unset, the
+/// provider is `aws` when the EC2 metadata service answers, else `none`.
+/// Anything not a plain cloud name is dropped.
+pub async fn topology(cfg: TopologyConfig<'_>) -> Topology {
+    topology_from(crate::secrets::IMDS, cfg).await
+}
+
+pub(crate) async fn topology_from(imds: &str, cfg: TopologyConfig<'_>) -> Topology {
+    let ask = cfg.provider != Some("none");
+    let get = |path: &'static str| async move {
+        if ask {
+            crate::secrets::imds_get(imds, path).await
+        } else {
+            None
         }
     };
-    tokio::join!(
-        get(zone, "placement/availability-zone"),
-        get(instance_id, "instance-id")
-    )
+    // Every path is asked even when agent.toml sets its value: an answer
+    // is what says the node is on EC2.
+    let (region, zone, instance_id) = tokio::join!(
+        get("placement/region"),
+        get("placement/availability-zone"),
+        get("instance-id"),
+    );
+    let on_ec2 = region.is_some() || zone.is_some() || instance_id.is_some();
+    let pick = |set: Option<&str>, found: Option<String>| {
+        set.map(str::to_string)
+            .or(found)
+            .filter(|v| valkvork_common::models::is_cloud_name(v))
+            .unwrap_or_default()
+    };
+    let provider = match cfg.provider {
+        Some(p) => p.to_string(),
+        None if on_ec2 => "aws".to_string(),
+        None => "none".to_string(),
+    };
+    Topology {
+        provider,
+        region: pick(cfg.region, region),
+        zone: pick(cfg.zone, zone),
+        fault_domain: pick(cfg.fault_domain, None),
+        instance_id: pick(cfg.instance_id, instance_id),
+    }
 }
 
 /// The local address used to reach the controller. A UDP "connect" picks the
@@ -124,6 +175,8 @@ mod tests {
                     "tok"
                 } else if req.starts_with("GET /latest/meta-data/placement/availability-zone") {
                     "us-west-1b\n"
+                } else if req.starts_with("GET /latest/meta-data/placement/region") {
+                    "us-west-1"
                 } else if req.starts_with("GET /latest/meta-data/instance-id") {
                     "i-0abc123"
                 } else {
@@ -136,18 +189,58 @@ mod tests {
                 let _ = s.write_all(resp.as_bytes()).await;
             }
         });
+        let t = topology_from(&addr, TopologyConfig::default()).await;
         assert_eq!(
-            topology_from(&addr, None, None).await,
-            ("us-west-1b".to_string(), "i-0abc123".to_string())
+            t,
+            Topology {
+                provider: "aws".into(),
+                region: "us-west-1".into(),
+                zone: "us-west-1b".into(),
+                fault_domain: String::new(),
+                instance_id: "i-0abc123".into(),
+            }
         );
+        // agent.toml's values win; a bad one is dropped.
+        let t = topology_from(
+            &addr,
+            TopologyConfig {
+                zone: Some("local"),
+                instance_id: Some("bad id!"),
+                fault_domain: Some("fd-1"),
+                ..Default::default()
+            },
+        )
+        .await;
         assert_eq!(
-            topology_from(&addr, Some("local"), Some("bad id!")).await,
-            ("local".to_string(), String::new())
+            (t.provider.as_str(), t.zone.as_str(), t.instance_id.as_str()),
+            ("aws", "local", "")
         );
-        // Off EC2: empty, quickly.
+        assert_eq!(t.fault_domain, "fd-1");
+        // provider = "none": the metadata service is not asked.
+        let t = topology_from(
+            &addr,
+            TopologyConfig {
+                provider: Some("none"),
+                zone: Some("rack-1"),
+                ..Default::default()
+            },
+        )
+        .await;
         assert_eq!(
-            topology_from("127.0.0.1:9", None, None).await,
-            (String::new(), String::new())
+            t,
+            Topology {
+                provider: "none".into(),
+                zone: "rack-1".into(),
+                ..Default::default()
+            }
+        );
+        // Off EC2: provider none, everything else empty, quickly.
+        assert_eq!(
+            topology_from("127.0.0.1:9", TopologyConfig::default()).await,
+            Topology {
+                provider: "none".into(),
+                ..Default::default()
+            }
         );
     }
 

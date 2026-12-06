@@ -804,7 +804,7 @@ impl Core {
                     &n.host_volumes,
                 )
                 .with_features(&e.features)
-                .with_topology(&n.zone, n.max_block_volumes),
+                .with_topology(&n.zone, &n.fault_domain, n.max_block_volumes),
             );
         }
         // Block volumes hold a node's attachment slot while attached there,

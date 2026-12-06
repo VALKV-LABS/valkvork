@@ -69,6 +69,11 @@ message Register {
   string instance_id = 14;              // e.g. "i-0ba574f883faac8a7"
   uint32 max_block_volumes = 15;        // attachment slots for block volumes
   repeated string block_volumes = 16;   // block volumes a container on the node still uses
+  // Topology (docs/components/scheduler.md, "Zones"): where the node runs.
+  // zone above is the AWS availability zone or the OCI availability domain.
+  string provider = 17;                 // "aws" | "none"; empty from older agents
+  string region = 18;                   // e.g. "us-west-1"
+  string fault_domain = 19;             // OCI fault domain; empty on AWS
 }
 
 message RegisterAck {

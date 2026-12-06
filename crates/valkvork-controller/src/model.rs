@@ -21,9 +21,13 @@ pub struct Node {
     pub allocatable_cpu_millicores: u32,
     pub allocatable_memory_bytes: u64,
     pub host_volumes: Vec<String>,
-    /// Availability zone and cloud instance id from `Register`; empty off a
-    /// cloud.
+    /// Topology and cloud instance id from `Register`; empty off a cloud
+    /// unless agent.toml sets them. `zone` is the AWS availability zone or
+    /// the OCI availability domain; `fault_domain` is OCI's, empty on AWS.
+    pub provider: String,
+    pub region: String,
     pub zone: String,
+    pub fault_domain: String,
     pub instance_id: String,
     pub max_block_volumes: u32,
     pub status: NodeStatus,

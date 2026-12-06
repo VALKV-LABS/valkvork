@@ -458,6 +458,7 @@ async fn run(cli: &Cli) -> Result<(), Failure> {
                     "NODE",
                     "HOSTNAME",
                     "CLASS",
+                    "ZONE",
                     "STATUS",
                     "CPU ALLOC",
                     "MEM ALLOC",
@@ -477,6 +478,7 @@ async fn run(cli: &Cli) -> Result<(), Failure> {
                             n.node_id.clone(),
                             n.hostname.clone(),
                             n.node_class.clone(),
+                            node_zone(n),
                             status,
                             format!(
                                 "{}/{}m",
@@ -763,6 +765,15 @@ fn time(ms: u64) -> String {
                 .to_string()
         })
         .unwrap_or_default()
+}
+
+/// A node's zone, and its fault domain where it has one: "AD-1/FD-2".
+fn node_zone(n: &pb::NodeSummary) -> String {
+    match (n.zone.as_str(), n.fault_domain.as_str()) {
+        ("", _) => "-".to_string(),
+        (z, "") => z.to_string(),
+        (z, fd) => format!("{z}/{fd}"),
+    }
 }
 
 fn dash(s: &str) -> String {

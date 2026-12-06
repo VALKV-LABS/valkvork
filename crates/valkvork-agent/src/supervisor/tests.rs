@@ -245,6 +245,7 @@ fn supervisor_with_secrets(rt: Arc<Fake>, dir: &Path) -> Arc<Supervisor> {
             node_id: "node-1".into(),
             node_class: "app".into(),
             hostname: "host-1".into(),
+            topology: Default::default(),
             secrets: Arc::new(crate::secrets::SecretResolver::new(
                 valkvork_common::config::SecretsConfig {
                     file_dirs: vec![secrets],
@@ -263,6 +264,15 @@ fn supervisor_with_secrets(rt: Arc<Fake>, dir: &Path) -> Arc<Supervisor> {
 }
 
 fn supervisor(rt: Arc<Fake>, dir: &Path) -> Arc<Supervisor> {
+    supervisor_in(rt, dir, Default::default())
+}
+
+/// A supervisor on a node with this topology.
+fn supervisor_in(
+    rt: Arc<Fake>,
+    dir: &Path,
+    topology: crate::identity::Topology,
+) -> Arc<Supervisor> {
     Supervisor::new(
         rt,
         SupervisorConfig {
@@ -275,6 +285,7 @@ fn supervisor(rt: Arc<Fake>, dir: &Path) -> Arc<Supervisor> {
             node_id: "node-1".into(),
             node_class: "app".into(),
             hostname: "host-1".into(),
+            topology,
             secrets: Arc::new(crate::secrets::SecretResolver::new(Default::default())),
             data_dir: dir.to_path_buf(),
             registry_auth_file: dir.join("none.json"),
@@ -476,6 +487,7 @@ async fn forbidden_host_volume_is_refused() {
             node_id: "node-1".into(),
             node_class: "app".into(),
             hostname: "host-1".into(),
+            topology: Default::default(),
             secrets: Arc::new(crate::secrets::SecretResolver::new(Default::default())),
             data_dir: d.path().to_path_buf(),
             registry_auth_file: d.path().join("none.json"),
@@ -578,6 +590,7 @@ fn supervisor_with(dir: &Path, vols: Vec<(&str, HostVolume)>) -> Arc<Supervisor>
             node_id: "node-1".into(),
             node_class: "app".into(),
             hostname: "host-1".into(),
+            topology: Default::default(),
             secrets: Arc::new(crate::secrets::SecretResolver::new(Default::default())),
             data_dir: dir.to_path_buf(),
             registry_auth_file: dir.join("none.json"),
@@ -709,6 +722,7 @@ async fn default_bind_address_and_metadata_label() {
             node_id: "node-1".into(),
             node_class: "app".into(),
             hostname: "host-1".into(),
+            topology: Default::default(),
             secrets: Arc::new(crate::secrets::SecretResolver::new(Default::default())),
             data_dir: d.path().to_path_buf(),
             registry_auth_file: d.path().join("none.json"),
@@ -1215,6 +1229,50 @@ async fn node_values_in_env() {
     );
 }
 
+/// ${node.zone} and the other topology values; a zone the node does not
+/// know fails the start rather than giving the workload an empty one.
+#[tokio::test]
+async fn node_topology_values_in_env() {
+    let d = tempfile::tempdir().unwrap();
+    let rt = Fake::new();
+    let s = supervisor_in(
+        rt.clone(),
+        d.path(),
+        crate::identity::Topology {
+            provider: "aws".into(),
+            region: "us-east-1".into(),
+            zone: "us-east-1b".into(),
+            fault_domain: String::new(),
+            instance_id: "i-1".into(),
+        },
+    );
+    let mut cmd = start_cmd("w1", 3);
+    cmd.env = [(
+        "WHERE".to_string(),
+        "${node.provider}/${node.region}/${node.zone}/${node.fault_domain}".to_string(),
+    )]
+    .into();
+    s.start(cmd).await.unwrap();
+    settle().await;
+    let env = rt.last_created().env;
+    assert!(
+        env.contains(&("WHERE".into(), "aws/us-east-1/us-east-1b/".into())),
+        "{env:?}"
+    );
+
+    // Off a cloud, with no zone in agent.toml.
+    let d = tempfile::tempdir().unwrap();
+    let rt = Fake::new();
+    let s = supervisor(rt.clone(), d.path());
+    let mut cmd = start_cmd("w2", 3);
+    cmd.env = [("Z".to_string(), "${node.zone}".to_string())].into();
+    s.start(cmd).await.unwrap();
+    settle().await;
+    let (st, reason, _) = state_of(&s, "w2").unwrap();
+    assert_eq!(st, WorkloadState::Failed);
+    assert!(reason.contains("NODE_VALUE_UNAVAILABLE"), "{reason}");
+}
+
 fn stop_cmd(wid: &str) -> pb::StopWorkload {
     pb::StopWorkload {
         command_id: "s".into(),
@@ -1366,6 +1424,7 @@ async fn containers_use_the_discovery_dns() {
         node_id: "node-1".into(),
         node_class: "app".into(),
         hostname: "host-1".into(),
+        topology: Default::default(),
         secrets: Arc::new(crate::secrets::SecretResolver::new(Default::default())),
         data_dir: d.path().to_path_buf(),
         registry_auth_file: d.path().join("none.json"),
