@@ -24,7 +24,7 @@ A tonic interceptor compares it in constant time and answers `UNAUTHENTICATED` o
 | `GetService` | `service_id` → `ServiceDetail` | Canonical spec as TOML, status, rollout status, counts, every workload, the last 20 scaling events |
 | `ListServices` | optional `service_id` → `ServiceSummary[]` | Image, version, target and running replicas, CPU utilisation, status, rollout status |
 | `ListWorkloads` | optional `service_id`, `node_id`, `status` → `WorkloadSummary[]` | Status, reason, restarts, version, node, timestamps |
-| `ListNodes` | optional `node_id`, `node_class` → `NodeSummary[]` | Capacity and allocation, status, draining, workload count, last heartbeat, agent and runtime versions, host volumes |
+| `ListNodes` | optional `node_id`, `node_class` → `NodeSummary[]` | Capacity and allocation, status, draining, workload count, last heartbeat, agent and runtime versions, host volumes, provider, region, zone, fault domain, instance id |
 | `DrainNode` / `UndrainNode` | `node_id` → `accepted` | Set or clear `draining` (FR-CON-08) |
 | `RemoveNode` | `node_id` → `accepted`, `workloads_stopped` | Forget an UNHEALTHY node: its LOST workloads become STOPPED (`NODE_REMOVED`) and its row is deleted. A HEALTHY node is refused with `FAILED_PRECONDITION` |
 | `ScaleService` | `service_id`, `replicas` → `old_replicas`, `new_replicas` | Set `target_replicas`, clamped to `[min, max]` with autoscaling (FR-CON-10) |

@@ -76,8 +76,13 @@ docker_socket       = "/var/run/docker.sock"
 registry_auth_file  = "/etc/valkvork/registry-auth.json"   # optional, Docker config.json format
 # advertise_ip      = "10.0.1.23"            # default: the local address routed to the controller
 metrics_listen_addr = "127.0.0.1:9401"       # must be loopback; omit to disable
-# zone              = "us-west-1a"           # default: the EC2 metadata service's; reported for block volumes
-# instance_id       = "i-0123456789abcdef0"  # default: the EC2 metadata service's
+# provider          = "aws"                  # "aws" or "none" (agent.toml values only). Default: aws
+                                             # when the EC2 metadata service answers, else none
+# region            = "us-west-1"            # default: the metadata service's
+# zone              = "us-west-1a"           # default: the metadata service's; spreads replicas,
+                                             # places block volumes, ${node.zone}
+# fault_domain      = "FAULT-DOMAIN-1"       # OCI; default: empty
+# instance_id       = "i-0123456789abcdef0"  # default: the metadata service's
 default_pids_limit  = 4096                   # processes and threads per container, unless the manifest
                                              # sets [security] pids_limit; 0 for no limit
 default_host_ip     = "advertise"            # ports whose manifest sets no host_ip: "advertise" (the

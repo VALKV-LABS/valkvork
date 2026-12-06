@@ -798,6 +798,9 @@ impl Core {
                     zone: n.zone.clone(),
                     instance_id: n.instance_id.clone(),
                     max_block_volumes: n.max_block_volumes,
+                    provider: n.provider.clone(),
+                    region: n.region.clone(),
+                    fault_domain: n.fault_domain.clone(),
                 }
             })
             .collect()
@@ -829,8 +832,25 @@ pub fn spec_to_toml(s: &valkvork_common::models::ServiceSpec) -> String {
         human_size(s.memory_bytes),
         human_size(s.disk_bytes)
     );
-    if let Some(c) = &s.required_class {
-        let _ = writeln!(o, "[constraints]\nrequired_class = {c:?}\n");
+    if s.required_class.is_some()
+        || s.spread_by.is_some()
+        || s.max_per_zone.is_some()
+        || !s.required_zones.is_empty()
+    {
+        let _ = writeln!(o, "[constraints]");
+        if let Some(c) = &s.required_class {
+            let _ = writeln!(o, "required_class = {c:?}");
+        }
+        if let Some(b) = &s.spread_by {
+            let _ = writeln!(o, "spread_by = {:?}", b.as_str());
+        }
+        if let Some(m) = s.max_per_zone {
+            let _ = writeln!(o, "max_per_zone = {m}");
+        }
+        if !s.required_zones.is_empty() {
+            let _ = writeln!(o, "required_zones = {}", toml_list(&s.required_zones));
+        }
+        o.push('\n');
     }
     if !s.env.is_empty() {
         let _ = writeln!(o, "[env]");
@@ -924,9 +944,13 @@ pub fn spec_to_toml(s: &valkvork_common::models::ServiceSpec) -> String {
     }
     let _ = writeln!(
         o,
-        "[update]\nmax_parallel = {}\nmin_healthy_time = \"{}s\"\n",
+        "[update]\nmax_parallel = {}\nmin_healthy_time = \"{}s\"",
         s.update.max_parallel, s.update.min_healthy_time_seconds
     );
+    if let Some(z) = s.update.max_parallel_zones {
+        let _ = writeln!(o, "max_parallel_zones = {z}");
+    }
+    o.push('\n');
     let _ = write!(
         o,
         "[restart]\nattempts = {}\ninterval = \"{}s\"\ndelay = \"{}s\"\n",
@@ -1000,6 +1024,16 @@ command = ["postgres", "-c", "wal_level=logical"]
 [resources]
 cpu = 1.0
 memory = "1GiB"
+
+[constraints]
+required_class = "storage"
+spread_by = "zone"
+max_per_zone = 1
+required_zones = ["us-east-1a", "us-east-1b"]
+
+[update]
+max_parallel = 1
+max_parallel_zones = 1
 
 [[ports]]
 name = "postgres"

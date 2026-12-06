@@ -23,6 +23,10 @@ disk   = "1GiB"       # ephemeral alloc directory limit
 
 [constraints]
 required_class = "general"     # only nodes whose agent.toml node_class matches
+# spread_by      = "zone"      # "zone", "fault_domain" or "node"; see scheduler.md
+# max_per_zone   = 1           # the most replicas in one zone (fault domain, node, per spread_by);
+                               # more stay PENDING instead of doubling up
+# required_zones = ["us-east-1a", "us-east-1b"]   # only nodes in these zones
 
 [env]
 LOG_LEVEL = "info"             # plaintext: not for secrets
@@ -64,6 +68,7 @@ grace    = "0s"                # after a start, failures before the first succes
 
 [update]
 max_parallel     = 1           # rolling update and drain concurrency
+# max_parallel_zones = 1       # move workloads out of at most this many zones at once
 min_healthy_time = "10s"       # how long a new workload must run (or, with [check], pass it)
                                # before its predecessor stops
 
@@ -91,8 +96,11 @@ options = { awslogs-group = "/valkv/dev", awslogs-stream = "${service.id}-${node
 | `ports.host_ip` | the agent's `default_host_ip`: `"advertise"`, the node's address, unless agent.toml changes it |
 | `resources.disk` | `"1GiB"` |
 | `constraints.required_class` | none: any node |
+| `constraints.spread_by` | `"zone"`: spread across zones where nodes report them, then across nodes |
+| `constraints.max_per_zone`, `constraints.required_zones` | no cap; any zone |
 | `check.path`, `check.interval`, `check.timeout`, `check.failures`, `check.grace` | `"/"` (http), `"10s"`, `"2s"`, `3`, `"0s"` |
 | `update.max_parallel`, `update.min_healthy_time` | `1`, `"10s"` |
+| `update.max_parallel_zones` | no limit |
 | `restart.attempts`, `restart.interval`, `restart.delay` | `3`, `"5m"`, `"5s"` |
 | `security.*` | Docker's defaults: writable root, its default capabilities, no `no-new-privileges`, no tmpfs. `instance_metadata = false`: no access to the metadata service where the agent blocks it |
 | `logging` | the node's Docker default (the golden image sets `local`, 50 MB × 3) |
@@ -227,6 +235,10 @@ SMTP_PASS   = "ssm:/valkv/dev/workloads/SMTP_PASS"                        # an e
 | `id` | The agent's node id: a UUID derived from `/etc/machine-id`, stable for the instance |
 | `class` | The node's class |
 | `hostname` | The node's hostname |
+| `provider` | `aws` or `none` (agent.toml `provider`, else `aws` when the EC2 metadata service answers) |
+| `region` | The node's region, e.g. `us-east-1` |
+| `zone` | The node's availability zone (AWS), e.g. `us-east-1b` |
+| `fault_domain` | The node's fault domain (OCI); empty where the provider has none |
 
 ```toml
 [env]
@@ -234,7 +246,7 @@ INGRESS_API_URL = "http://${node.advertise_ip}:4000/ingress"
 SQLDB_NODE_ID   = "${node.id}"
 ```
 
-Validation (VE-01, `INVALID_RESOURCE_SPEC` at `env.<KEY>`) rejects an unknown name or an unclosed reference. Such a workload needs an agent with the `node_values` feature.
+Validation (VE-01, `INVALID_RESOURCE_SPEC` at `env.<KEY>`) rejects an unknown name or an unclosed reference. Such a workload needs an agent with the `node_values` feature; one using `provider`, `region`, `zone` or `fault_domain`, in `[env]` or a `[logging]` option, also needs `node_topology`. `region` and `zone` come from the metadata service or agent.toml; a node that knows neither fails the start with `NODE_VALUE_UNAVAILABLE` rather than give the workload an empty value. A workload that only needs to know where it runs no longer needs `[security] instance_metadata = true` to read it from the metadata service.
 
 **A secret inside a value.** An `[env]` value can contain `${secret:NAME}`, where `NAME` is a key of `[secrets]`. The agent substitutes the resolved value at container start, so a connection URL can embed a password:
 

@@ -7,14 +7,67 @@ use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 use valkvork_common::models::{
-    now_ms, DesiredState, EventKind, RolloutStatus, ServiceStatus, SubjectType, WorkloadStatus,
+    now_ms, DesiredState, EventKind, RolloutStatus, ServiceStatus, SpreadBy, SubjectType,
+    WorkloadStatus,
 };
 
 const CONTROLLER: &str = "controller";
+
+/// `[update] max_parallel_zones`: migrations take workloads out of at most
+/// `limit` spread domains at once.
+struct ZoneGate {
+    limit: Option<usize>,
+    busy: HashSet<String>,
+}
+
+impl ZoneGate {
+    fn new(limit: Option<u32>) -> Self {
+        Self {
+            limit: limit.map(|l| l.max(1) as usize),
+            busy: HashSet::new(),
+        }
+    }
+
+    /// Count a migration in flight from `domain`.
+    fn hold(&mut self, domain: Option<String>) {
+        if let (Some(_), Some(d)) = (self.limit, domain) {
+            self.busy.insert(d);
+        }
+    }
+
+    /// May a workload in `domain` move now? Yes when its domain is already
+    /// moving or there is room for one more; then it holds the domain. A
+    /// workload whose node is unknown is never held back.
+    fn admit(&mut self, domain: Option<String>) -> bool {
+        let (Some(limit), Some(d)) = (self.limit, domain) else {
+            return true;
+        };
+        if self.busy.contains(&d) {
+            return true;
+        }
+        if self.busy.len() < limit {
+            self.busy.insert(d);
+            return true;
+        }
+        false
+    }
+}
 /// FR-CON-05: after this many consecutive failures the service is DEGRADED.
 const DEGRADED_AFTER: u32 = 5;
 
 impl Core {
+    /// The spread domain of the node a workload is (or was last) on.
+    fn workload_domain(&self, workload_id: &str, by: SpreadBy) -> Option<String> {
+        let w = self.workloads.get(workload_id)?;
+        let n = &self.nodes.get(w.node_id.as_ref()?)?.node;
+        Some(crate::scheduler::domain_of(
+            by,
+            &n.node_id,
+            &n.zone,
+            &n.fault_domain,
+        ))
+    }
+
     /// One full pass over every service. Cheap at the NFR-04 scale, so it
     /// runs after every state change as well as on the periodic tick.
     pub(crate) fn reconcile(&mut self) {
@@ -207,6 +260,7 @@ impl Core {
         let mut stop_first_ids: Vec<String> = Vec::new();
         let mut to_stop = Vec::new();
         let mut in_flight = 0usize;
+        let mut moving_from: Vec<String> = Vec::new();
         let mut need_replacement = Vec::new();
         let halted = rollout == RolloutStatus::Halted;
         // Oldest first, so a rollout proceeds in a stable order.
@@ -223,6 +277,7 @@ impl Core {
                             stop_first_ids.push(old.workload_id.clone());
                         }
                         in_flight += 1;
+                        moving_from.push(old.workload_id.clone());
                     }
                 }
                 None => {
@@ -243,6 +298,15 @@ impl Core {
             .expect("service exists");
         let budget = max_parallel.saturating_sub(in_flight);
         let backoff = self.replacement_blocked(service_id);
+        let by = svc.spec.spread_by.unwrap_or_default();
+        let mut gate = ZoneGate::new(svc.spec.update.max_parallel_zones);
+        for old in &moving_from {
+            gate.hold(self.workload_domain(old, by));
+        }
+        let need_replacement: Vec<String> = need_replacement
+            .into_iter()
+            .filter(|old| gate.admit(self.workload_domain(old, by)))
+            .collect();
         for old in need_replacement
             .into_iter()
             .take(if backoff { 0 } else { budget })
@@ -265,7 +329,7 @@ impl Core {
                     EventKind::Deploy,
                     SubjectType::Workload,
                     &old,
-                    format!("{service_id}: its replacement can only run where {old} is (a static host port or a volume on the only eligible node), so {old} is stopped first"),
+                    format!("{service_id}: its replacement can only run once {old} is gone (a static host port or a volume on the only eligible node, or max_per_zone), so {old} is stopped first"),
                     CONTROLLER,
                 );
             }
@@ -352,11 +416,29 @@ impl Core {
         } else {
             max_parallel.saturating_sub(in_flight)
         };
+        // A replacement still coming up holds the domain of the workload
+        // it replaced (it may not be placed yet).
+        let by = svc.spec.spread_by.unwrap_or_default();
+        let mut gate = ZoneGate::new(svc.spec.update.max_parallel_zones);
+        for w in live.iter().filter(|w| !healthy(w)) {
+            let from = w.replaces_workload_id.as_deref().unwrap_or(&w.workload_id);
+            gate.hold(
+                self.workload_domain(from, by)
+                    .or_else(|| self.workload_domain(&w.workload_id, by)),
+            );
+        }
         let mut moving: Vec<(String, bool)> = Vec::new();
         let mut excluded = HashSet::new();
         for (_, old, is_outdated) in movers {
             if moving.len() >= budget {
                 break;
+            }
+            let mut probe = ZoneGate {
+                limit: gate.limit,
+                busy: gate.busy.clone(),
+            };
+            if !probe.admit(self.workload_domain(&old, by)) {
+                continue;
             }
             // Would the replacements fit once these old workloads are gone?
             excluded.insert(old.clone());
@@ -370,7 +452,10 @@ impl Core {
                 }
             }
             match fits {
-                Ok(_) => moving.push((old, is_outdated)),
+                Ok(_) => {
+                    gate.admit(self.workload_domain(&old, by));
+                    moving.push((old, is_outdated));
+                }
                 Err(reason) => {
                     excluded.remove(&old);
                     let first = self
@@ -518,9 +603,22 @@ impl Core {
                 self.insert_workload(w);
             }
         } else if slots.len() > target {
-            // Excess order: PENDING, then ASSIGNED, then RUNNING on the
-            // most-allocated node, newest first (FR-CON-05).
+            // Excess order: PENDING, then ASSIGNED, then RUNNING in the
+            // spread domain (zone) with the most replicas, on the
+            // most-allocated node, newest first (FR-CON-05). One at a time,
+            // so the zones even out.
             let snap = self.snapshot();
+            let by = svc.spec.spread_by.unwrap_or_default();
+            let domain = |w: &Workload| {
+                w.node_id
+                    .as_ref()
+                    .and_then(|n| snap.nodes.get(n))
+                    .map(|n| n.domain(by))
+            };
+            let mut in_domain: HashMap<String, usize> = HashMap::new();
+            for d in slots.iter().filter_map(|w| domain(w)) {
+                *in_domain.entry(d).or_default() += 1;
+            }
             let rank = |w: &Workload| match w.status {
                 WorkloadStatus::Pending => 0,
                 WorkloadStatus::Assigned => 1,
@@ -533,22 +631,34 @@ impl Core {
                     .map(|n| n.alloc_ratio())
                     .unwrap_or(0.0)
             };
-            let mut ordered: Vec<&Workload> = slots.clone();
-            ordered.sort_by(|a, b| {
-                rank(a)
-                    .cmp(&rank(b))
-                    .then(
-                        ratio(b)
-                            .partial_cmp(&ratio(a))
-                            .unwrap_or(std::cmp::Ordering::Equal),
-                    )
-                    .then(Reverse(a.created_at).cmp(&Reverse(b.created_at)))
-            });
-            let excess: Vec<String> = ordered
-                .iter()
-                .take(slots.len() - target)
-                .map(|w| w.workload_id.clone())
-                .collect();
+            let mut left: Vec<&Workload> = slots.clone();
+            let mut excess: Vec<String> = Vec::new();
+            for _ in 0..slots.len() - target {
+                let crowd = |w: &Workload| {
+                    domain(w)
+                        .and_then(|d| in_domain.get(&d).copied())
+                        .unwrap_or(0)
+                };
+                let Some((i, _)) = left.iter().enumerate().min_by(|(_, a), (_, b)| {
+                    rank(a)
+                        .cmp(&rank(b))
+                        .then(crowd(b).cmp(&crowd(a)))
+                        .then(
+                            ratio(b)
+                                .partial_cmp(&ratio(a))
+                                .unwrap_or(std::cmp::Ordering::Equal),
+                        )
+                        .then(Reverse(a.created_at).cmp(&Reverse(b.created_at)))
+                        .then(a.workload_id.cmp(&b.workload_id))
+                }) else {
+                    break;
+                };
+                let w = left.swap_remove(i);
+                if let Some(c) = domain(w).and_then(|d| in_domain.get_mut(&d)) {
+                    *c -= 1;
+                }
+                excess.push(w.workload_id.clone());
+            }
             for wid in excess {
                 // Stopping a slot that is mid-migration also cancels its replacement's role.
                 self.stop_workload(&wid, "SCALED_DOWN");
@@ -576,10 +686,31 @@ impl Core {
                 continue;
             };
             let started = Instant::now();
-            let placed = snap.place(&spec);
+            let placed = snap.place_detailed(&spec);
             self.metrics.observe_schedule(started.elapsed());
             match placed {
-                Ok(node_id) => {
+                Ok(crate::scheduler::Placement {
+                    node_id,
+                    passed_over,
+                }) => {
+                    if let Some(skipped) = passed_over {
+                        let by = spec.spread_by.unwrap_or_default();
+                        let to = snap
+                            .nodes
+                            .get(&node_id)
+                            .map(|n| n.domain(by))
+                            .unwrap_or_default();
+                        self.event(
+                            EventKind::Workload,
+                            SubjectType::Workload,
+                            &wid,
+                            format!(
+                                "{sid}: placed in {noun} {to}: {noun} {skipped} has fewer of its replicas, but none of its nodes can take one",
+                                noun = by.noun()
+                            ),
+                            CONTROLLER,
+                        );
+                    }
                     snap.reserve(&node_id, &spec, true);
                     if let Some(w) = self.wl(&wid) {
                         w.status = WorkloadStatus::Assigned;

@@ -27,7 +27,7 @@ With an `https://` endpoint the controller's certificate is verified against `--
 | `status <service>` | One service: status, rollout, counts, workloads, scaling events, the canonical spec |
 | `workloads [--service S] [--node N] [--status S]` | Workloads with version, node, status, restarts, age, reason |
 | `events [--kind K] [--limit N]` | Cluster events, newest first. Kinds: `NODE`, `WORKLOAD`, `DEPLOY`, `SCALE`, `AUDIT` |
-| `node list [--class C]` | Nodes with allocation, workloads, heartbeat age and runtime |
+| `node list [--class C]` | Nodes with zone (and fault domain), allocation, workloads, heartbeat age and runtime |
 | `node drain <id>` / `node undrain <id>` | Move workloads off a node, or allow placements again |
 | `node remove <id>` | Forget an UNHEALTHY node, such as a terminated VM. Its LOST workloads are marked STOPPED. If it comes back, it joins as a new node |
 | `volume list` | Block volumes: state, size, class (and gp3 IOPS and throughput), zone, node, the services that name it, cloud id, last error |
@@ -56,8 +56,8 @@ $ valkvork scale service api 4
 service "api": replicas 2 → 4
 
 $ valkvork node list
-NODE                                  HOSTNAME    CLASS    STATUS   CPU ALLOC  MEM ALLOC       WORKLOADS  HEARTBEAT  RUNTIME
-590060ce-04ae-4caf-84e6-3814a15888de  worker-1    general  HEALTHY  450/5500m  128MiB/11.2GiB  3          1s ago     docker/29.5.2
+NODE                                  HOSTNAME    CLASS    ZONE        STATUS   CPU ALLOC  MEM ALLOC       WORKLOADS  HEARTBEAT  RUNTIME
+590060ce-04ae-4caf-84e6-3814a15888de  worker-1    general  us-west-1a  HEALTHY  450/5500m  128MiB/11.2GiB  3          1s ago     docker/29.5.2
 
 $ valkvork events --kind AUDIT
 TIME                 KIND   ACTOR        MESSAGE

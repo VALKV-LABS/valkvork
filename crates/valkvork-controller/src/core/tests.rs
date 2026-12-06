@@ -76,6 +76,14 @@ fn features_for(id: &str) -> Vec<String> {
     }
 }
 
+/// A node's zone: the part of its id after a '.' ("a.z2" is in z2), else
+/// zone-a.
+fn zone_for(id: &str) -> String {
+    id.split_once('.')
+        .map(|(_, z)| z.to_string())
+        .unwrap_or_else(|| "zone-a".into())
+}
+
 static CONN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 fn register_with(
@@ -110,7 +118,10 @@ fn register_full(
         host_volumes,
         inventory,
         runtime: "docker/27.3.1".into(),
-        zone: "zone-a".into(),
+        provider: "aws".into(),
+        region: "region-1".into(),
+        zone: zone_for(id),
+        fault_domain: String::new(),
         instance_id: format!("i-{id}"),
         max_block_volumes: 20,
         block_volumes: vec![],
@@ -2196,4 +2207,167 @@ mod block_volumes {
         assert_eq!(i.name, "orders-db");
         assert!(matches!(i.op, VolumeOp::Create { ref zone, .. } if zone == "zone-a"));
     }
+}
+
+// ----------------------------------------------------------------------
+// Zones (issue #30). Node ids name their zone: "a.z1" is in z1.
+// ----------------------------------------------------------------------
+
+fn zone_of_workload(w: &Workload) -> String {
+    zone_for(w.node_id.as_deref().unwrap())
+}
+
+fn live_zones(c: &Core, svc: &str) -> Vec<String> {
+    let mut z: Vec<String> = c
+        .workloads
+        .values()
+        .filter(|w| w.service_id == svc && w.is_live() && w.node_id.is_some())
+        .map(zone_of_workload)
+        .collect();
+    z.sort();
+    z
+}
+
+/// Acceptance: three replicas over three zones, one per zone; with a zone
+/// down the third stays PENDING with a reason instead of doubling up.
+#[test]
+fn zones_one_replica_per_zone_and_pending_when_a_zone_is_down() {
+    let mut c = core();
+    let agents: Vec<_> = ["a.z1", "a2.z1", "b.z2", "c.z3"]
+        .iter()
+        .map(|n| register(&mut c, n))
+        .collect();
+    let m = manifest(
+        "kv",
+        "kv:1",
+        3,
+        "[constraints]\nspread_by = \"zone\"\nmax_per_zone = 1\n",
+    );
+    apply(&mut c, &m);
+    for a in &agents {
+        run_all(&mut c, a);
+    }
+    assert_eq!(live_zones(&c, "kv"), vec!["z1", "z2", "z3"]);
+
+    // Every node of z1 goes silent.
+    for id in ["a.z1", "a2.z1"] {
+        c.nodes.get_mut(id).unwrap().last_seen = Instant::now() - Duration::from_secs(11);
+    }
+    c.check_health();
+    c.reconcile();
+    c.finish().unwrap();
+    let pending = by_status(&c, "kv", WorkloadStatus::Pending);
+    assert_eq!(pending.len(), 1);
+    assert_eq!(
+        pending[0].status_reason.as_deref(),
+        Some("NO_NODE: zone at max_per_zone 1 on 2, unhealthy or draining: 2")
+    );
+    assert_eq!(by_status(&c, "kv", WorkloadStatus::Running).len(), 2);
+}
+
+/// Without a cap the replacement doubles up in another zone, and an event
+/// says which zone it passed over.
+#[test]
+fn zones_fall_back_with_an_event() {
+    let mut c = core();
+    let agents: Vec<_> = ["a.z1", "b.z2", "c.z3"]
+        .iter()
+        .map(|n| register(&mut c, n))
+        .collect();
+    apply(&mut c, &manifest("kv", "kv:1", 3, ""));
+    for a in &agents {
+        run_all(&mut c, a);
+    }
+    assert_eq!(live_zones(&c, "kv"), vec!["z1", "z2", "z3"]);
+    c.nodes.get_mut("a.z1").unwrap().last_seen = Instant::now() - Duration::from_secs(11);
+    c.check_health();
+    c.reconcile();
+    c.finish().unwrap();
+    assert!(by_status(&c, "kv", WorkloadStatus::Pending).is_empty());
+    let events = c.db.event_messages_for_test();
+    assert!(
+        events
+            .iter()
+            .any(|e| e.contains("zone z1 has fewer of its replicas")),
+        "{events:?}"
+    );
+}
+
+/// Scaling down takes replicas from the zone with the most first, even
+/// when another zone's node is more allocated.
+#[test]
+fn zones_scale_down_evens_out_zones() {
+    let mut c = core();
+    let agents: Vec<_> = ["a.z1", "b.z1", "c.z2"]
+        .iter()
+        .map(|n| register(&mut c, n))
+        .collect();
+    apply(&mut c, &manifest("kv", "kv:1", 3, ""));
+    for a in &agents {
+        run_all(&mut c, a);
+    }
+    assert_eq!(live_zones(&c, "kv"), vec!["z1", "z1", "z2"]);
+    // c is the most allocated node, which alone would pick its replica.
+    c.nodes
+        .get_mut("c.z2")
+        .unwrap()
+        .node
+        .allocatable_memory_bytes = 512 << 20;
+    apply(&mut c, &manifest("kv", "kv:1", 2, ""));
+    assert_eq!(live_zones(&c, "kv"), vec!["z1", "z2"]);
+}
+
+/// `max_parallel_zones = 1`: a rolling update moves workloads out of one
+/// zone at a time, whatever max_parallel allows.
+#[test]
+fn zones_rolling_update_one_zone_at_a_time() {
+    let mut c = core();
+    let agents: Vec<_> = ["a.z1", "b.z1", "c.z2", "d.z2"]
+        .iter()
+        .map(|n| register(&mut c, n))
+        .collect();
+    let m = |image: &str| {
+        manifest(
+            "kv",
+            image,
+            4,
+            "[update]\nmax_parallel = 4\nmax_parallel_zones = 1\n",
+        )
+    };
+    apply(&mut c, &m("kv:1"));
+    for a in &agents {
+        run_all(&mut c, a);
+    }
+    assert_eq!(live_zones(&c, "kv"), vec!["z1", "z1", "z2", "z2"]);
+    apply(&mut c, &m("kv:2"));
+    let moving: Vec<String> = c
+        .workloads
+        .values()
+        .filter(|w| w.service_version == 2 && w.is_live())
+        .map(|w| {
+            let old = &c.workloads[w.replaces_workload_id.as_deref().unwrap()];
+            zone_of_workload(old)
+        })
+        .collect();
+    assert_eq!(moving.len(), 2, "both workloads of one zone: {moving:?}");
+    assert_eq!(moving[0], moving[1]);
+
+    // Without the limit all four move at once.
+    let mut c = core();
+    let agents: Vec<_> = ["a.z1", "b.z1", "c.z2", "d.z2"]
+        .iter()
+        .map(|n| register(&mut c, n))
+        .collect();
+    let m = |image: &str| manifest("kv", image, 4, "[update]\nmax_parallel = 4\n");
+    apply(&mut c, &m("kv:1"));
+    for a in &agents {
+        run_all(&mut c, a);
+    }
+    apply(&mut c, &m("kv:2"));
+    let new = c
+        .workloads
+        .values()
+        .filter(|w| w.service_version == 2 && w.is_live())
+        .count();
+    assert_eq!(new, 4);
 }

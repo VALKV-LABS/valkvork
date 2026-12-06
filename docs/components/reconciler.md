@@ -49,7 +49,7 @@ Stopping a PENDING workload marks it STOPPED at once; it never reached a node. S
 
 A **replacing** apply bumps the service's `version` (see [manifests.md](manifests.md#change-classification)). A workload whose `service_version` is lower is **outdated**. A workload on a node with `draining = true` must also move. Both use the same mechanism (FR-CON-07, FR-CON-08):
 
-1. For a workload that must move and has no replacement yet, create one: PENDING, current version, `replaces_workload_id` set to the old workload. At most `update.max_parallel` replacements are in flight at once.
+1. For a workload that must move and has no replacement yet, create one: PENDING, current version, `replaces_workload_id` set to the old workload. At most `update.max_parallel` replacements are in flight at once, and with `update.max_parallel_zones = N` they replace workloads in at most N zones (spread domains, see [scheduler.md](scheduler.md#zones)).
 2. The scheduler places the replacement like any other workload. A draining node is never chosen.
 3. Once the replacement has been RUNNING for `update.min_healthy_time`, stop the old workload (`status_reason` ROLLED_OUT or DRAINED).
 4. When no live workload is outdated, the rollout status returns to NONE and a `DEPLOY` event records "rollout complete".
@@ -67,7 +67,7 @@ A service that mounts a **single-writer** host volume (any writable host volume 
 
 Each replica is down between its old container stopping and its new one starting. Halting works as above, except that the replica whose new version failed has no old copy to fall back to: it is retried under the failure backoff until the service is fixed, for example by applying the previous manifest again.
 
-**When the replacement has nowhere else to go.** A start-new-then-stop-old update of a service with a static host port, on a class with one node, can never place the new workload while the old one holds the port. When a replacement is PENDING and could be placed once the workload it replaces is gone, that workload is stopped first, with a `DEPLOY` event saying so, as in a stop-first update. With room on another node the update still starts the new workload first.
+**When the replacement has nowhere else to go.** A start-new-then-stop-old update of a service with a static host port, on a class with one node, can never place the new workload while the old one holds the port. Nor can one of a service with `max_per_zone` whose every zone is at the cap. When a replacement is PENDING and could be placed once the workload it replaces is gone, that workload is stopped first, with a `DEPLOY` event saying so, as in a stop-first update. With room on another node the update still starts the new workload first.
 
 **Halting.** If a workload of the current version fails during a rollout, `rollout_status` becomes HALTED. No more outdated workloads are replaced, and the old ones keep running. The next apply that changes anything resets the halt and the rollout resumes or is superseded. There is no automatic rollback.
 

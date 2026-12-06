@@ -237,6 +237,9 @@ async fn agent_session(
             runtime: "loadtest/1".into(),
             zone: format!("load-zone-{}", a.i % 3),
             instance_id: format!("i-load{:04}", a.i),
+            provider: "none".into(),
+            region: "load".into(),
+            fault_domain: String::new(),
             max_block_volumes: 20,
             block_volumes: vec![],
             features: valkvork_common::models::AGENT_FEATURES

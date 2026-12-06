@@ -186,6 +186,8 @@ pub struct SupervisorConfig {
     pub node_id: String,
     pub node_class: String,
     pub hostname: String,
+    /// Where the node runs, for `${node.zone}` and the other topology values.
+    pub topology: crate::identity::Topology,
     /// Resolves [secrets] references at container start.
     pub secrets: Arc<SecretResolver>,
     /// The controller's service endpoints, for the discovery DNS.
@@ -791,6 +793,12 @@ impl Supervisor {
             "id" => Some(self.cfg.node_id.as_str()),
             "class" => Some(self.cfg.node_class.as_str()),
             "hostname" => Some(self.cfg.hostname.as_str()),
+            "provider" => Some(self.cfg.topology.provider.as_str()),
+            // Unknown off a cloud unless agent.toml sets them.
+            "region" => Some(self.cfg.topology.region.as_str()).filter(|v| !v.is_empty()),
+            "zone" => Some(self.cfg.topology.zone.as_str()).filter(|v| !v.is_empty()),
+            // Empty where the provider has none (AWS).
+            "fault_domain" => Some(self.cfg.topology.fault_domain.as_str()),
             _ => None,
         };
         for (k, v) in &cmd.env {

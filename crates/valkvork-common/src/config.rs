@@ -248,13 +248,26 @@ pub struct AgentConfig {
     /// The most processes and threads a container may have when its
     /// manifest sets no `[security] pids_limit`; 0 for no limit.
     pub default_pids_limit: u32,
-    /// The node's availability zone; unset: from the EC2 metadata service.
+    /// Where the node's topology comes from: `"aws"` (the EC2 metadata
+    /// service) or `"none"` (only the values set here). Unset: `aws` when
+    /// the metadata service answers, else `none`.
+    pub provider: Option<String>,
+    /// The node's region; unset: from the provider's metadata service.
+    pub region: Option<String>,
+    /// The node's availability zone; unset: from the provider's metadata
+    /// service.
     pub zone: Option<String>,
+    /// The node's fault domain within its zone (OCI); unset: from the
+    /// provider's metadata service, empty on AWS.
+    pub fault_domain: Option<String>,
     /// The node's cloud instance id; unset: from the EC2 metadata service.
     pub instance_id: Option<String>,
     /// Cloud block volumes on this node (docs/block-volumes.md).
     pub block_volumes: BlockVolumesConfig,
 }
+
+/// agent.toml `provider` values.
+pub const PROVIDERS: &[&str] = &["aws", "none"];
 
 /// agent.toml `[block_volumes]`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -326,7 +339,10 @@ impl Default for AgentConfig {
             default_host_ip: "advertise".to_string(),
             instance_metadata: InstanceMetadataConfig::default(),
             default_pids_limit: 4096,
+            provider: None,
+            region: None,
             zone: None,
+            fault_domain: None,
             instance_id: None,
             block_volumes: BlockVolumesConfig::default(),
         }
@@ -392,7 +408,20 @@ impl AgentConfig {
                 self.default_host_ip
             )));
         }
-        for (key, v) in [("zone", &self.zone), ("instance_id", &self.instance_id)] {
+        if let Some(p) = &self.provider {
+            if !PROVIDERS.contains(&p.as_str()) {
+                return Err(ValkvorkError::Config(format!(
+                    "provider {p:?} must be one of {}",
+                    PROVIDERS.join(", ")
+                )));
+            }
+        }
+        for (key, v) in [
+            ("region", &self.region),
+            ("zone", &self.zone),
+            ("fault_domain", &self.fault_domain),
+            ("instance_id", &self.instance_id),
+        ] {
             if let Some(v) = v {
                 if !crate::models::is_cloud_name(v) {
                     return Err(ValkvorkError::Config(format!(
